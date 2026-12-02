@@ -1,0 +1,8 @@
+haystack-ai
+fastapi
+uvicorn[standard]
+numpy
+scipy
+nltk
+scikit-learn
+requests
