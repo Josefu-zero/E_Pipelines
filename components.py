@@ -1,8 +1,11 @@
 """Componentes Haystack. Envuelven el motor del examen (ir_text.py / ir_engine.py)."""
+import gzip
 import hashlib
 import io
 import json
 import math
+import os
+import re
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -15,36 +18,69 @@ from ir_engine import IRIndex, MODELS
 
 
 # ----------------------------------------------------------------------------- carga
+_HF_URL = re.compile(r"huggingface\.co/datasets/([^/\s]+/[^/?#\s]+)")
+_HF_ID = re.compile(r"^[\w.-]+/[\w.-]+$")
+
+
+def parse_hf_repo(source: str):
+    """'https://huggingface.co/datasets/BeIR/nfcorpus' o 'BeIR/nfcorpus' -> 'BeIR/nfcorpus'; si no es HF -> None."""
+    m = _HF_URL.search(source)
+    if m:
+        return m.group(1)
+    if _HF_ID.match(source) and not Path(source).exists():
+        return source
+    return None
+
+
 @component
 class CorpusLoader:
-    """Descarga (o lee) un zip BEIR y devuelve documentos, consultas y qrels.
+    """Carga un corpus estilo BEIR y devuelve documentos, consultas y qrels.
 
-    No asume el nombre de la carpeta interna: busca por sufijo, así sirve para cualquier dataset BEIR.
+    `url` puede ser:
+      - Hugging Face: 'https://huggingface.co/datasets/BeIR/nfcorpus' (o 'BeIR/nfcorpus').
+        Lee corpus.jsonl.gz y queries.jsonl.gz de ese repo y los qrels de '<repo>-qrels'.
+      - Un .zip de BEIR (URL o ruta local) con corpus.jsonl, queries.jsonl y qrels/test.tsv.
     """
 
     def __init__(self, cache_dir: str = ".cache", qrels_split: str = "test"):
         self.cache_dir = Path(cache_dir)
         self.qrels_split = qrels_split
 
-    def _fetch(self, url: str) -> bytes:
-        if not url.startswith(("http://", "https://")):          # ruta local
-            return Path(url).read_bytes()
+    # ---- descarga con caché en disco
+    def _get(self, url: str) -> bytes:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        cached = self.cache_dir / (hashlib.md5(url.encode()).hexdigest() + ".zip")
+        cached = self.cache_dir / hashlib.md5(url.encode()).hexdigest()
         if not cached.exists():
-            r = requests.get(url, timeout=300)
+            headers = {"Authorization": f"Bearer {os.environ['HF_TOKEN']}"} if os.getenv("HF_TOKEN") else {}
+            r = requests.get(url, timeout=300, headers=headers)
             r.raise_for_status()
             cached.write_bytes(r.content)
         return cached.read_bytes()
 
     @staticmethod
-    def _jsonl(z: zipfile.ZipFile, name: str) -> List[dict]:
-        return [json.loads(l) for l in z.read(name).decode("utf-8").splitlines() if l.strip()]
+    def _jsonl(raw: bytes) -> List[dict]:
+        return [json.loads(l) for l in raw.decode("utf-8").splitlines() if l.strip()]
 
-    @component.output_types(documents=List[Document], queries=List[Dict[str, Any]],
-                            qrels=Dict[str, Dict[str, int]])
-    def run(self, url: str):
-        z = zipfile.ZipFile(io.BytesIO(self._fetch(url)))
+    @staticmethod
+    def _qrels(raw: bytes) -> Dict[str, Dict[str, int]]:
+        qrels: Dict[str, Dict[str, int]] = defaultdict(dict)
+        for line in raw.decode("utf-8").splitlines()[1:]:          # 1a línea = encabezado
+            if line.strip():
+                q, d, s = line.split("\t")
+                qrels[q][d] = int(s)
+        return dict(qrels)
+
+    # ---- fuentes
+    def _from_hf(self, repo: str):
+        base = "https://huggingface.co/datasets/{}/resolve/main/{}"
+        corpus = self._jsonl(gzip.decompress(self._get(base.format(repo, "corpus.jsonl.gz"))))
+        queries = self._jsonl(gzip.decompress(self._get(base.format(repo, "queries.jsonl.gz"))))
+        qrels = self._qrels(self._get(base.format(f"{repo}-qrels", f"{self.qrels_split}.tsv")))
+        return corpus, queries, qrels
+
+    def _from_zip(self, source: str):
+        raw = Path(source).read_bytes() if not source.startswith(("http://", "https://")) else self._get(source)
+        z = zipfile.ZipFile(io.BytesIO(raw))
         names = z.namelist()
 
         def find(suffix):
@@ -53,19 +89,18 @@ class CorpusLoader:
                 raise FileNotFoundError(f"No encontré '*{suffix}' dentro del zip. Contenido: {names[:10]}")
             return hits[0]
 
-        corpus = self._jsonl(z, find("corpus.jsonl"))
-        queries = self._jsonl(z, find("queries.jsonl"))
-        qrels_name = next((n for n in names if "qrels" in n and n.endswith(f"{self.qrels_split}.tsv")), None)
-        qrels: Dict[str, Dict[str, int]] = defaultdict(dict)
-        if qrels_name:
-            for line in z.read(qrels_name).decode("utf-8").splitlines()[1:]:
-                if line.strip():
-                    q, d, s = line.split("\t")
-                    qrels[q][d] = int(s)
+        qn = next((n for n in names if "qrels" in n and n.endswith(f"{self.qrels_split}.tsv")), None)
+        return (self._jsonl(z.read(find("corpus.jsonl"))), self._jsonl(z.read(find("queries.jsonl"))),
+                self._qrels(z.read(qn)) if qn else {})
 
+    @component.output_types(documents=List[Document], queries=List[Dict[str, Any]],
+                            qrels=Dict[str, Dict[str, int]])
+    def run(self, url: str):
+        repo = parse_hf_repo(url)
+        corpus, queries, qrels = self._from_hf(repo) if repo else self._from_zip(url)
         docs = [Document(id=str(d["_id"]), content=d.get("text", "") or "",
                          meta={"title": d.get("title", "") or ""}) for d in corpus]
-        return {"documents": docs, "queries": queries, "qrels": dict(qrels)}
+        return {"documents": docs, "queries": queries, "qrels": qrels}
 
 
 # ----------------------------------------------------------------------------- indexación
@@ -132,7 +167,7 @@ class RetrievalEvaluator:
         self.retriever = retriever
         self.k = k
 
-    @component.output_types(metrics=Dict[str, Dict[str, float]], n_queries=int)
+    @component.output_types(metrics=Dict[str, Dict[str, float]], n_queries=int, n_judgments=int)
     def run(self, queries: List[Dict[str, Any]], qrels: Dict[str, Dict[str, int]]):
         text = {str(q["_id"]): q["text"] for q in queries}
         qids = [q for q in qrels if q in text]
@@ -147,4 +182,5 @@ class RetrievalEvaluator:
             m = len(qids) or 1
             metrics[model] = {f"P@{self.k}": round(sum(p) / m, 4), f"R@{self.k}": round(sum(r) / m, 4),
                               f"NDCG@{self.k}": round(sum(n) / m, 4)}
-        return {"metrics": metrics, "n_queries": len(qids)}
+        return {"metrics": metrics, "n_queries": len(qids),
+                "n_judgments": sum(len(qrels[q]) for q in qids)}

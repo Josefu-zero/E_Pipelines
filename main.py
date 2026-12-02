@@ -10,7 +10,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["index", "eval", "search"])
     ap.add_argument("query", nargs="?")
-    ap.add_argument("--url", default=config.CORPUS_URL, help="URL/ruta del zip BEIR (sobrescribe CORPUS_URL)")
+    ap.add_argument("--url", default=config.CORPUS_URL, help="URL de Hugging Face (o zip BEIR) que sobrescribe CORPUS_URL")
     ap.add_argument("--model", default="bm25")
     ap.add_argument("--top-k", type=int, default=5)
     a = ap.parse_args()
@@ -20,8 +20,15 @@ def main():
             {"loader": {"url": a.url}, "builder": {"source_url": a.url}})
         print(json.dumps(out["builder"], indent=2))
     elif a.cmd == "eval":
+        meta_file = config.INDEX_DIR / "corpus.json"
+        built_from = json.loads(meta_file.read_text())["source_url"] if meta_file.exists() else None
+        if built_from != a.url:
+            print(f"AVISO: artifacts/ se construyó desde {built_from!r}, pero evalúas {a.url!r}. "
+                  "Corre 'python main.py index' primero.")
         out = pipelines.build_evaluation_pipeline().run({"loader": {"url": a.url}})
         print(f"Consultas evaluadas: {out['evaluator']['n_queries']}")
+        print(f"Documentos indexados: {json.loads(meta_file.read_text())['documents']}"
+              f" | vocabulario: {json.loads(meta_file.read_text())['vocabulary_size']}")
         print(json.dumps(out["evaluator"]["metrics"], indent=2))
     else:
         out = pipelines.build_query_pipeline().run(

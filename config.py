@@ -2,11 +2,9 @@
 import os
 from pathlib import Path
 
-# Zip en formato BEIR (corpus.jsonl, queries.jsonl, qrels/test.tsv). Acepta URL http(s) o ruta local.
-CORPUS_URL = os.getenv(
-    "CORPUS_URL",
-    "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/nfcorpus.zip",
-)
+# URL del dataset en Hugging Face (formato BEIR: corpus + queries, y qrels en '<repo>-qrels').
+# Tambien acepta 'BeIR/nfcorpus', un .zip de BEIR (URL o ruta local).
+CORPUS_URL = os.getenv("CORPUS_URL", "https://huggingface.co/datasets/BeIR/nfcorpus")
 QRELS_SPLIT = os.getenv("QRELS_SPLIT", "test")
 INDEX_DIR = Path(os.getenv("INDEX_DIR", "artifacts"))
 CACHE_DIR = Path(os.getenv("CACHE_DIR", ".cache"))
